@@ -7,10 +7,9 @@
 
 #include <string.h>
 #include "utf.h"
+#include <stdbool.h>
 
 #define MAX_SMS_NR 32
-
-typedef int bool;
 
 #define true 1
 #define false 0
@@ -61,9 +60,31 @@ struct ByteArray {
     unsigned int len;
 };
 
+// 级联短信信息
+struct ConcatInfo {
+    int ref;           // 消息参考号
+    int total;         // 总片段数
+    int seq;           // 当前片段序号(从1开始)
+    bool is_concat;    // 是否为级联短信
+};
+
+// 电话号码结构（符合 E.164 标准）
+struct PhoneNumber {
+    bool is_international;     // 是否为国际号码（有+前缀）
+    char country_code[4];      // 国家代码：最多3位 + '\0'
+    char national[32];         // 本地/国内号码
+};
+
+// 解码结果数组（支持混合解码）
+struct SMS_Array {
+    struct SMS_Struct *messages;  // 短信数组
+    int count;                     // 短信数量
+};
+
 struct SMS_Struct {
     char *SCA;         // 服务中心地址
-    char *OA;          // 发送方地址
+    char *OA;          // 发送方地址（完整格式）
+    struct PhoneNumber OA_Parsed;  // 发送方号码解析结果
     char *SCTS;        // 服务中心时间戳
     struct UDHS *UDH;     // 用户数据头
     char *UD;          // 用户数据
@@ -80,11 +101,29 @@ struct SMS_Struct {
     bool TC;              // 文本压缩指示 0： 未压缩 1：压缩
     int MC;               // 消息类型 -1： 无 1：移动设备特定类型 2：SIM特定类型 3：终端设备特定类型
 
+    struct ConcatInfo concat;  // 级联短信信息
+
 };
 
 
-// 短信解码
-struct SMS_Struct PDUDecoding(const char *data);
+// 短信解码（统一接口，自动处理单条/级联/混合短信）
+// pdus: PDU字符串数组（可以是单条或多条）
+// count: PDU数组长度
+// result_count: 返回解码后的短信数量（输出参数）
+// 返回: SMS_Struct数组，包含所有解码后的独立短信（级联短信已自动合并）
+// 注意: 返回的数组需要调用者释放内存
+struct SMS_Struct *PDUDecoding(const char **pdus, int count, int *result_count);
+
+// 从UDH中提取级联短信信息（内部使用）
+struct ConcatInfo ExtractConcatInfo(struct UDHS *udh);
+
+// 级联短信合并（内部使用）
+struct SMS_Struct *MergeConcatSMS(struct SMS_Struct *sms_array, int count);
+
+// E.164 标准电话号码解析
+// 返回 true 表示解析成功，false 表示格式不正确
+bool parse_e164(const char *input, struct PhoneNumber *out);
+
 
 // 短信编码, 自动确定编码方案
 struct PDUS *PDUEncoding(char *DA, char *UDC, struct UDHS *udhs);

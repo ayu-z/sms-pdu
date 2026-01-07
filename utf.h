@@ -73,7 +73,7 @@ Boolean isLegalUTF8Sequence(const UTF8 *source, const UTF8 *sourceEnd);
 // 获得下一个char的起始地址
 u_int32_t next_char(unsigned char **string);
 
-const unsigned char *utf32toutf8(wchar_t *source, unsigned char *target, size_t size,  int *len);
+const unsigned char *utf32toutf8(UTF32 *source, unsigned char *target, size_t size,  int *len);
 
 unsigned char *utf16toutf8(unsigned short *source, unsigned char *target, size_t size,  int *len);
 unsigned short *utf8toutf16(unsigned char *source, unsigned short *target, size_t size,  int *len);

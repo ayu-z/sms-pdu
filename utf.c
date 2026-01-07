@@ -3,7 +3,6 @@
 //
 #include "utf.h"
 #include <stdio.h>
-#include <wchar.h>
 #include <string.h>
 
 static const int halfShift = 10;
@@ -573,15 +572,23 @@ ConversionResult ConvertUTF8toUTF32(
 
    --------------------------------------------------------------------- */
 
-const unsigned char *utf32toutf8(wchar_t *source, unsigned char *target, size_t size,  int *len){
+const unsigned char *utf32toutf8(UTF32 *source, unsigned char *target, size_t size,  int *len){
 
-    wchar_t *s_start;
+    UTF32 *s_start;
     unsigned char *t_start;
+
+    // Calculate UTF32 string length (count until null terminator)
+    UTF32 *temp = source;
+    size_t utf32_len = 0;
+    while (*temp != 0) {
+        utf32_len++;
+        temp++;
+    }
 
     s_start = source;
     t_start = target;
 
-    if (ConvertUTF32toUTF8((const UTF32**) &s_start, (UTF32*)s_start + wcslen(source), (UTF8**)&t_start, (UTF8*)t_start + size, strictConversion) == conversionOK) {
+    if (ConvertUTF32toUTF8((const UTF32**) &s_start, (UTF32*)s_start + utf32_len, (UTF8**)&t_start, (UTF8*)t_start + size, strictConversion) == conversionOK) {
         *len = t_start - target;
     }
     else {

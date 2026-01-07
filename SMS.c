@@ -5,11 +5,41 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <ctype.h>
 #include "SMS.h"
 #include "alphabet.h"
 
 #define SUB_STR_SIZE 512
 char temp[SUB_STR_SIZE];
+
+// 常用国家代码列表（符合 E.164 标准）
+// 按长度从长到短排序，优先匹配长代码
+static const char *country_codes[] = {
+    // 3位国家代码
+    "886",  // 台湾
+    "852",  // 香港
+    // 2位国家代码
+    "91",   // 印度
+    "86",   // 中国
+    "82",   // 韩国
+    "81",   // 日本
+    "66",   // 泰国
+    "65",   // 新加坡
+    "64",   // 新西兰
+    "63",   // 菲律宾
+    "62",   // 印度尼西亚
+    "61",   // 澳大利亚
+    "60",   // 马来西亚
+    "49",   // 德国
+    "44",   // 英国
+    "39",   // 意大利
+    "34",   // 西班牙
+    "33",   // 法国
+    // 1位国家代码
+    "7",    // 俄罗斯/哈萨克斯坦
+    "1",    // 美国/加拿大
+    NULL
+};
 
 // some constant
 
@@ -48,7 +78,74 @@ char *sub_str(const char *str, int start, int size) {
     return temp;
 }
 
-struct SMS_Struct PDUDecoding(const char *data) {
+// 辅助函数：检查字符串是否全为数字
+static bool is_digits(const char *s) {
+    if (!s || !*s) return false;
+    while (*s) {
+        if (!isdigit((unsigned char)*s))
+            return false;
+        s++;
+    }
+    return true;
+}
+
+// E.164 标准电话号码解析
+// 参数：
+//   input: 输入电话号码
+//   out: 输出解析结果
+// 返回：true=解析成功，false=格式错误
+bool parse_e164(const char *input, struct PhoneNumber *out) {
+    if (!input || !out)
+        return false;
+
+    memset(out, 0, sizeof(*out));
+
+    const char *p = input;
+
+    // 检查是否有国际前缀
+    if (*p == '+') {
+        out->is_international = true;
+        p++;
+    }
+
+    // E.164 要求：只包含数字
+    if (!is_digits(p))
+        return false;
+
+    size_t len = strlen(p);
+
+    // E.164 要求：最少4位（至少要有国家码+一些本地号码），最多15位
+    if (len < 4 || len > 15)
+        return false;
+
+    // 如果不是国际号码，直接作为本地号码
+    if (!out->is_international) {
+        strncpy(out->national, p, sizeof(out->national) - 1);
+        return true;
+    }
+
+    // 国际号码：使用国家代码列表匹配（从长到短，1-3位）
+    for (int i = 0; country_codes[i] != NULL; i++) {
+        size_t cc_len = strlen(country_codes[i]);
+
+        // 检查是否匹配
+        if (len > cc_len && strncmp(p, country_codes[i], cc_len) == 0) {
+            // 复制国家代码
+            memcpy(out->country_code, country_codes[i], cc_len);
+            out->country_code[cc_len] = '\0';
+
+            // 复制国内号码
+            strncpy(out->national, p + cc_len, sizeof(out->national) - 1);
+            return true;
+        }
+    }
+
+    // 未找到匹配的国家代码，返回失败
+    // （真正的E.164号码必须有有效的国家代码）
+    return false;
+}
+
+struct SMS_Struct PDUDecoding_Single(const char *data) {
 
     struct SMS_Struct sms;
     int end_index;
@@ -68,6 +165,9 @@ struct SMS_Struct PDUDecoding(const char *data) {
 
     // 发送方SME的地址
     sms.OA = OADecoding(data, end_index, &end_index);
+
+    // 解析发送方电话号码（E.164 标准）
+    parse_e164(sms.OA, &sms.OA_Parsed);
 
     // 协议标识
     sms.PID = strtol(sub_str(data, end_index, 2), NULL, 16);
@@ -97,15 +197,113 @@ struct SMS_Struct PDUDecoding(const char *data) {
     // 用户数据头
     if (sms.UDHI) {
         sms.UDH = UDHDecoding(data, end_index + 2);
+        sms.concat = ExtractConcatInfo(sms.UDH);
     }
     else {
         sms.UDH = NULL;
+        sms.concat.is_concat = false;
+        sms.concat.ref = 0;
+        sms.concat.total = 0;
+        sms.concat.seq = 0;
     }
 
     // 用户数据
     sms.UD = UserDataDecoding(data, end_index, sms.UDHI, sms.DCS);
 
     return sms;
+}
+
+// 统一的PDU解码接口 - 自动处理单条/级联/混合短信
+struct SMS_Struct *PDUDecoding(const char **pdus, int count, int *result_count) {
+    if (pdus == NULL || count <= 0) {
+        if (result_count) *result_count = 0;
+        return NULL;
+    }
+
+    // 解码所有PDU
+    struct SMS_Struct *sms_array = (struct SMS_Struct *)malloc(sizeof(struct SMS_Struct) * count);
+    for (int i = 0; i < count; i++) {
+        sms_array[i] = PDUDecoding_Single(pdus[i]);
+    }
+
+    // 分组：按发送方和参考号分组
+    struct SMS_Struct **groups = (struct SMS_Struct **)malloc(sizeof(struct SMS_Struct *) * count);
+    int *group_counts = (int *)malloc(sizeof(int) * count);
+    int *group_refs = (int *)malloc(sizeof(int) * count);
+    char **group_oas = (char **)malloc(sizeof(char *) * count);
+    int group_num = 0;
+
+    // 初始化
+    for (int i = 0; i < count; i++) {
+        group_counts[i] = 0;
+        group_refs[i] = -1;
+        group_oas[i] = NULL;
+        groups[i] = (struct SMS_Struct *)malloc(sizeof(struct SMS_Struct) * count);
+    }
+
+    // 分组处理
+    for (int i = 0; i < count; i++) {
+        if (!sms_array[i].concat.is_concat) {
+            // 非级联短信，单独成组
+            groups[group_num][0] = sms_array[i];
+            group_counts[group_num] = 1;
+            group_refs[group_num] = -1;
+            group_oas[group_num] = sms_array[i].OA;
+            group_num++;
+        } else {
+            // 级联短信，查找所属组
+            int found = -1;
+            for (int j = 0; j < group_num; j++) {
+                if (group_refs[j] == sms_array[i].concat.ref &&
+                    strcmp(group_oas[j], sms_array[i].OA) == 0) {
+                    found = j;
+                    break;
+                }
+            }
+
+            if (found >= 0) {
+                // 找到所属组，添加到该组
+                groups[found][group_counts[found]++] = sms_array[i];
+            } else {
+                // 未找到，创建新组
+                groups[group_num][0] = sms_array[i];
+                group_counts[group_num] = 1;
+                group_refs[group_num] = sms_array[i].concat.ref;
+                group_oas[group_num] = sms_array[i].OA;
+                group_num++;
+            }
+        }
+    }
+
+    // 合并每个组
+    struct SMS_Struct *result = (struct SMS_Struct *)malloc(sizeof(struct SMS_Struct) * group_num);
+
+    for (int i = 0; i < group_num; i++) {
+        if (group_counts[i] == 1) {
+            // 单条短信，直接复制
+            result[i] = groups[i][0];
+        } else {
+            // 级联短信，合并
+            struct SMS_Struct *merged = MergeConcatSMS(groups[i], group_counts[i]);
+            if (merged != NULL) {
+                result[i] = *merged;
+                free(merged);
+            }
+        }
+    }
+
+    // 清理
+    for (int i = 0; i < count; i++) {
+        free(groups[i]);
+    }
+    free(groups);
+    free(group_counts);
+    free(group_refs);
+    free(group_oas);
+    free(sms_array);
+
+    if (result_count) *result_count = group_num;
+    return result;
 }
 
 
@@ -141,8 +339,8 @@ char *SCADecoding(const char *data, int *EndIndex) {
     }
 
     //  去掉填充的 'F'
-    if (result[strlen(result) - 1] == L'F') {
-        result[strlen(result) - 1] = L'\0';
+    if (result[strlen(result) - 1] == 'F') {
+        result[strlen(result) - 1] = '\0';
     }
 
     return result;
@@ -247,6 +445,7 @@ struct UDHS *UDHDecoding(const char *data, int index) {
         }
         result->UDH[result->count].IEI = IEI;
         result->UDH[result->count].IED = IED;
+        result->UDH[result->count].count = IEDL;  // 保存实际数据长度
         result->count++;
         i += IEDL + 2;
     }
@@ -284,7 +483,7 @@ char *UserDataDecoding(const char *data, int index, bool UDHI, enum EnumDCS dcs)
         for (int i = 0; i < len; i++) {
             code[0] = strtol(sub_str(data, (i << 2) + index, 4), NULL, 16);
             code[1] = 0;
-            utf32toutf8((wchar_t*)code, (unsigned char*)buf, len * 3, &utf8_len);
+            utf32toutf8((UTF32*)code, (unsigned char*)buf, len * 3, &utf8_len);
             buf += utf8_len;
         }
 
@@ -550,7 +749,7 @@ struct UDS *UDCSplit(char *UDC, struct UDHS *udhs, enum EnumDCS DCS) {
             else
                 return NULL;
         }
-        if (UDC == NULL || utf8len(UDC) <= room) {
+        if (UDC == NULL || utf8len((unsigned char *)UDC) <= room) {
             result = (struct UDS *) malloc(sizeof(struct UDS));
             result->Data = (char **)malloc(sizeof(char *));
             result->total = 1;
@@ -571,7 +770,7 @@ struct UDS *UDCSplit(char *UDC, struct UDHS *udhs, enum EnumDCS DCS) {
             if (room < 1)
                 return NULL;
 
-            int len = utf8len(UDC);
+            int len = utf8len((unsigned char *)UDC);
 
             result = (struct UDS *) malloc(sizeof(struct UDS));
             result->total = 0;
@@ -580,12 +779,12 @@ struct UDS *UDCSplit(char *UDC, struct UDHS *udhs, enum EnumDCS DCS) {
             for (int i = 0; i < len; i += room) {
 		    int real_size;
                 if (i + room < len) {
-		    real_size = utf8_get_size(UDC + index, room);
+		    real_size = utf8_get_size((unsigned char *)(UDC + index), room);
                     result->Data[result->total] = (char*)malloc(sizeof(char) * (real_size + 1));
                     strcpy(result->Data[result->total++],sub_str(UDC, index, real_size));
                 }
                 else {
-		    real_size = utf8_get_size(UDC + index, len - i);
+		    real_size = utf8_get_size((unsigned char *)(UDC + index), len - i);
                     result->Data[result->total] = (char*)malloc(sizeof(char) * (real_size + 1));
                     strcpy(result->Data[result->total++], sub_str(UDC, index, -1));
                 }
@@ -1062,4 +1261,129 @@ char *BIT7Pack(struct ByteArray *Bit7Array, int UDHL) {
     buf[0] = '\0';
     return result;
 }
+
+// 从UDH中提取级联短信信息
+struct ConcatInfo ExtractConcatInfo(struct UDHS *udh) {
+    struct ConcatInfo info;
+    info.is_concat = false;
+    info.ref = 0;
+    info.total = 0;
+    info.seq = 0;
+
+    if (udh == NULL || udh->count == 0) {
+        return info;
+    }
+
+    // 查找级联短信信息元素 (IEI = 0 或 8)
+    for (int i = 0; i < udh->count; i++) {
+        if (udh->UDH[i].IEI == 0) {
+            // 8位参考号
+            if (udh->UDH[i].count >= 3) {
+                info.is_concat = true;
+                info.ref = (unsigned char)udh->UDH[i].IED[0];
+                info.total = (unsigned char)udh->UDH[i].IED[1];
+                info.seq = (unsigned char)udh->UDH[i].IED[2];
+                break;
+            }
+        }
+        else if (udh->UDH[i].IEI == 8) {
+            // 16位参考号
+            if (udh->UDH[i].count >= 4) {
+                info.is_concat = true;
+                info.ref = ((unsigned char)udh->UDH[i].IED[0] << 8) | (unsigned char)udh->UDH[i].IED[1];
+                info.total = (unsigned char)udh->UDH[i].IED[2];
+                info.seq = (unsigned char)udh->UDH[i].IED[3];
+                break;
+            }
+        }
+    }
+
+    return info;
+}
+
+// 级联短信合并
+struct SMS_Struct *MergeConcatSMS(struct SMS_Struct *sms_array, int count) {
+    if (sms_array == NULL || count <= 0) {
+        return NULL;
+    }
+
+    // 检查是否都是级联短信且属于同一组
+    if (!sms_array[0].concat.is_concat) {
+        // 不是级联短信，直接返回第一条
+        struct SMS_Struct *result = (struct SMS_Struct *)malloc(sizeof(struct SMS_Struct));
+        *result = sms_array[0];
+        return result;
+    }
+
+    int total = sms_array[0].concat.total;
+    int ref = sms_array[0].concat.ref;
+
+    // 验证所有短信都属于同一组
+    for (int i = 1; i < count; i++) {
+        if (!sms_array[i].concat.is_concat ||
+            sms_array[i].concat.ref != ref ||
+            sms_array[i].concat.total != total) {
+            printf("错误：短信片段不属于同一组\n");
+            return NULL;
+        }
+    }
+
+    // 检查是否所有片段都齐全
+    if (count != total) {
+        printf("警告：短信片段不完整 (%d/%d)\n", count, total);
+    }
+
+    // 创建排序数组（按序号排序）
+    struct SMS_Struct *sorted = (struct SMS_Struct *)malloc(sizeof(struct SMS_Struct) * total);
+    for (int i = 0; i < total; i++) {
+        sorted[i].UD = NULL;  // 初始化为NULL
+    }
+
+    // 按序号放置短信片段
+    for (int i = 0; i < count; i++) {
+        int seq = sms_array[i].concat.seq - 1;  // 序号从1开始，转换为0开始的索引
+        if (seq >= 0 && seq < total) {
+            sorted[seq] = sms_array[i];
+        }
+    }
+
+    // 检查是否有缺失的片段
+    for (int i = 0; i < total; i++) {
+        if (sorted[i].UD == NULL) {
+            printf("错误：缺少第 %d 个片段\n", i + 1);
+            free(sorted);
+            return NULL;
+        }
+    }
+
+    // 计算合并后的总长度
+    int total_len = 0;
+    for (int i = 0; i < total; i++) {
+        if (sorted[i].UD != NULL) {
+            total_len += strlen(sorted[i].UD);
+        }
+    }
+
+    // 创建合并后的短信结构
+    struct SMS_Struct *result = (struct SMS_Struct *)malloc(sizeof(struct SMS_Struct));
+    *result = sorted[0];  // 复制第一条的基本信息
+
+    // 合并用户数据
+    result->UD = (char *)malloc(sizeof(char) * (total_len + 1));
+    result->UD[0] = '\0';
+
+    for (int i = 0; i < total; i++) {
+        if (sorted[i].UD != NULL) {
+            strcat(result->UD, sorted[i].UD);
+        }
+    }
+
+    // 标记为已合并的完整短信
+    result->concat.is_concat = false;
+    result->concat.seq = 0;
+
+    free(sorted);
+    return result;
+}
+
 
